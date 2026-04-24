@@ -137,6 +137,15 @@ function isConfigured() {
 let gatewayProc = null;
 let gatewayStarting = null;
 
+// Auto-respawn state for the openclaw gateway subprocess.
+// The wrapper's healthcheck stays green even when the gateway dies, so without
+// in-process respawn a single TLS hiccup inside openclaw silently takes the
+// bot offline until manual redeploy.
+let gatewayShuttingDown = false;
+let gatewayRestartTimer = null;
+let gatewayCrashCount = 0;
+let gatewayStartedAt = null;
+
 // Debug breadcrumbs for common Railway failures (502 / "Application failed to respond").
 let lastGatewayError = null;
 let lastGatewayExit = null;
@@ -199,12 +208,15 @@ async function startGateway() {
       OPENCLAW_WORKSPACE_DIR: WORKSPACE_DIR,
     },
   });
+  gatewayStartedAt = Date.now();
 
   gatewayProc.on("error", (err) => {
     const msg = `[gateway] spawn error: ${String(err)}`;
     console.error(msg);
     lastGatewayError = msg;
     gatewayProc = null;
+    gatewayStartedAt = null;
+    if (!gatewayShuttingDown) scheduleGatewayRespawn();
   });
 
   gatewayProc.on("exit", (code, signal) => {
@@ -212,7 +224,34 @@ async function startGateway() {
     console.error(msg);
     lastGatewayExit = { code, signal, at: new Date().toISOString() };
     gatewayProc = null;
+    if (gatewayStartedAt && Date.now() - gatewayStartedAt > 5 * 60 * 1000) {
+      gatewayCrashCount = 0;
+    }
+    gatewayStartedAt = null;
+    if (gatewayShuttingDown) return;
+    scheduleGatewayRespawn();
   });
+}
+
+function scheduleGatewayRespawn() {
+  if (gatewayRestartTimer) return;
+  gatewayCrashCount += 1;
+  if (gatewayCrashCount > 20) {
+    console.error("[gateway] respawn limit exceeded; staying down");
+    return;
+  }
+  const backoffSeq = [2000, 5000, 15000, 30000];
+  const delayMs = backoffSeq[Math.min(gatewayCrashCount - 1, backoffSeq.length - 1)] || 60000;
+  console.error(`[gateway] scheduling respawn in ${delayMs}ms (attempt ${gatewayCrashCount})`);
+  gatewayRestartTimer = setTimeout(async () => {
+    gatewayRestartTimer = null;
+    try {
+      await ensureGatewayRunning();
+    } catch (err) {
+      console.error(`[gateway] respawn failed: ${String(err)}`);
+      if (!gatewayProc) scheduleGatewayRespawn();
+    }
+  }, delayMs);
 }
 
 async function runDoctorBestEffort() {
@@ -259,6 +298,11 @@ async function ensureGatewayRunning() {
 
 async function restartGateway() {
   if (gatewayProc) {
+    gatewayShuttingDown = true;
+    if (gatewayRestartTimer) {
+      clearTimeout(gatewayRestartTimer);
+      gatewayRestartTimer = null;
+    }
     try {
       gatewayProc.kill("SIGTERM");
     } catch {
@@ -267,6 +311,8 @@ async function restartGateway() {
     // Give it a moment to exit and release the port.
     await sleep(750);
     gatewayProc = null;
+    gatewayShuttingDown = false;
+    gatewayCrashCount = 0;
   }
   return ensureGatewayRunning();
 }
